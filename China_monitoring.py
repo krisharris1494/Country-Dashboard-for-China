@@ -1024,5 +1024,184 @@ def main() -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# Streamlit front end  (used when launched with:  streamlit run China_monitoring.py)
+# --------------------------------------------------------------------------
+REFRESH_TTL_SECONDS = 6 * 3600      # live re-fetch from the sources at most every 6 hours
+
+ST_CSS = f"""
+<style>
+  .stApp {{ background:#070c1d; }}
+  .block-container {{ padding-top:1rem; max-width:1320px; }}
+  .hero {{ position:relative; overflow:hidden; border-radius:14px; border:1px solid #1f2c49; }}
+  .hero svg {{ display:block; width:100%; height:200px; }}
+  .hero-text {{ position:absolute; left:0; top:0; padding:18px 26px; }}
+  .hero .h1 {{ margin:0; padding:0; line-height:1.15; font-size:clamp(22px,3vw,36px); font-weight:800; color:{INK};
+             text-shadow:0 0 18px rgba(226,77,139,.55); }}
+  .hero .sub {{ color:{INK_2}; font-size:14px; }} .hero .zh {{ color:{BUND}; font-weight:700; }}
+  .statusbar {{ display:flex; flex-wrap:wrap; gap:8px 24px; margin:12px 0 18px; font-size:13px; color:{INK_2}; }}
+  .statusbar .pill {{ border:1px solid {PEARL}; border-radius:999px; padding:2px 10px; color:{INK}; }}
+  .tile {{ background:{SURFACE}; border:1px solid #1f2c49; border-top:2px solid {PEARL}; border-radius:10px;
+          padding:10px 14px; margin-bottom:10px; }}
+  .tile-zh {{ color:{BUND}; font-size:12px; font-weight:700; }} .tile-en {{ color:{INK_2}; font-size:12px; }}
+  .tile-val {{ font-size:26px; font-weight:800; color:{INK}; }} .tile-sub {{ color:{INK_2}; font-size:11px; }}
+  .card-h {{ display:flex; gap:10px; align-items:flex-start; }}
+  .card-h .num {{ font-weight:800; color:{PEARL}; font-size:20px; }}
+  .card-h h3 {{ margin:0; padding:0; font-size:17px; color:{INK}; }} .card-h .zh {{ color:{BUND}; font-size:13px; }}
+  .badge {{ margin-left:auto; font-size:11px; padding:3px 8px; border-radius:6px; }}
+  .badge.ok {{ background:rgba(10,172,35,.15); color:#7be38a; }}
+  .badge.stale {{ background:rgba(236,70,71,.18); color:#ff9a9a; }}
+  .meta {{ display:grid; grid-template-columns:130px 1fr; gap:3px 12px; font-size:12.5px; color:{INK};
+          border-top:1px solid #1f2c49; padding-top:8px; }}
+  .meta dt {{ color:{INK_2}; }} .meta dd {{ margin:0; }} .meta a {{ color:#ff9ec4; }}
+</style>
+"""
+
+
+def _series_summary(key: str, df: pd.DataFrame) -> tuple[str, str, str]:
+    """(latest observation label, latest value text, change-vs-prior text)"""
+    if df.empty:
+        return "—", "—", ""
+    spec = SERIES[key]
+    ser = df["lpr_1y" if key == "lpr" else "value"].dropna()
+    latest_txt, tile_val, delta_txt = obs_label(key, ser.index.max()), spec["fmt"].format(ser.iloc[-1]), ""
+    if len(ser) > 1:
+        diff = ser.iloc[-1] - ser.iloc[-2]
+        arrow = "▲" if diff > 0 else "▼" if diff < 0 else "■"
+        delta_txt = f"{arrow} {diff:+.{4 if key == 'cny' else 2}f}{'' if key == 'cny' else ' pp'} vs prior"
+    return latest_txt, tile_val, delta_txt
+
+
+def streamlit_app() -> None:
+    import streamlit as st
+
+    st.set_page_config(page_title="China Economic Monitor · 中国经济监测", page_icon="🏙️", layout="wide")
+    st.markdown(ST_CSS, unsafe_allow_html=True)
+
+    @st.cache_data(ttl=REFRESH_TTL_SECONDS, show_spinner=False)
+    def live_refresh(_nonce: int) -> dict:
+        return refresh(full=False)
+
+    with st.sidebar:
+        st.markdown("### 🏙️ Data refresh")
+        st.caption("The page re-checks the official sources automatically at most every "
+                   f"{REFRESH_TTL_SECONDS // 3600} hours. A GitHub Actions job also refreshes the data daily.")
+        if st.button("Fetch latest data now"):
+            live_refresh.clear()
+
+    with st.spinner("Checking NBS and CFETS for new data… (the very first run downloads 10 years and can take a few minutes)"):
+        try:
+            meta = live_refresh(0)
+        except Exception as exc:  # noqa: BLE001 - never let a source outage blank the page
+            st.warning(f"Live refresh failed ({exc}); showing the last saved data.")
+            meta = load_meta()
+
+    frames = {k: load_cache(k) for k in SERIES}
+    ok_utc, ok_sh = fmt_dt(meta.get("last_successful_refresh_utc"))
+    att_utc, _ = fmt_dt(meta.get("last_attempt_utc"))
+
+    st.markdown(f"""<div class="hero">{SKYLINE_SVG}<div class="hero-text"><div class="h1">China Economic Monitor</div>
+      <div class="sub"><span class="zh">中国经济监测 · 上海版</span> · 8 official indicators, refreshed automatically</div></div></div>
+      <div class="statusbar"><span class="pill">Last successful refresh: <b>{ok_utc}</b> ({ok_sh})</span>
+      <span>Last refresh attempt: {att_utc}</span>
+      <span>Each chart shows its own <b>latest observation</b> date (the period the data refer to).</span></div>""",
+                unsafe_allow_html=True)
+
+    failed = [SERIES[k]["en"] for k in SERIES if meta.get("series", {}).get(k, {}).get("status") != "ok"]
+    if failed:
+        st.warning("Not refreshed on the last attempt (showing saved data where available): " + ", ".join(failed)
+                   + ". The error for each series is in the sidebar under *Run details*.")
+
+    # KPI tiles: 2 rows x 4
+    keys = list(SERIES)
+    for row in (keys[:4], keys[4:]):
+        for col, key in zip(st.columns(4), row):
+            spec = SERIES[key]
+            latest_txt, tile_val, delta_txt = _series_summary(key, frames[key])
+            label = {"lpr": "1-year LPR", "cny": "USD/CNY fixing"}.get(key, spec["en"].split(" (")[0])
+            col.markdown(f"""<div class="tile"><div class="tile-zh">{html.escape(spec['zh'].split(' · ')[0])}</div>
+              <div class="tile-en">{html.escape(label)}</div><div class="tile-val">{html.escape(tile_val)}</div>
+              <div class="tile-sub">{html.escape(latest_txt)} · {html.escape(delta_txt)}</div></div>""",
+                         unsafe_allow_html=True)
+
+    # Chart cards: 2 per row
+    for i in range(0, len(keys), 2):
+        for col, key in zip(st.columns(2, gap="medium"), keys[i:i + 2]):
+            spec, df = SERIES[key], frames[key]
+            m = meta.get("series", {}).get(key, {})
+            status = m.get("status", "missing")
+            source = m.get("source_used", spec["source"])
+            latest_txt, _, _ = _series_summary(key, df)
+            badge = ('<span class="badge ok">✓ refreshed</span>' if status == "ok" else
+                     '<span class="badge stale">⚠ STALE – showing saved data</span>' if status == "stale" else
+                     '<span class="badge stale">⚠ no data yet</span>')
+            with col.container(border=True):
+                st.markdown(f"""<div class="card-h"><div class="num">{keys.index(key) + 1:02d}</div>
+                  <div><h3>{html.escape(spec['en'])}</h3><div class="zh">{html.escape(spec['zh'])}</div></div>{badge}</div>""",
+                            unsafe_allow_html=True)
+                if df.empty:
+                    st.info("No data yet for this series – see Run details in the sidebar.")
+                else:
+                    fig = make_figure(key, df)
+                    cfg = {"displaylogo": False}
+                    try:
+                        st.plotly_chart(fig, width="stretch", config=cfg, key=f"chart-{key}")
+                    except TypeError:  # older Streamlit
+                        st.plotly_chart(fig, use_container_width=True, config=cfg, key=f"chart-{key}")
+                st.markdown(f"""<dl class="meta">
+                  <dt>Units</dt><dd>{html.escape(spec['units'])}</dd>
+                  <dt>Frequency</dt><dd>{html.escape(spec['freq'])}</dd>
+                  <dt>Latest observation</dt><dd><b>{html.escape(latest_txt)}</b></dd>
+                  <dt>Source</dt><dd><a href="{spec['source_url']}" target="_blank">{html.escape(source)}</a> ·
+                      <a href="{spec['release_url']}" target="_blank">official releases</a></dd>
+                  <dt>Transformation</dt><dd>{html.escape(spec['transform'])}</dd>
+                  <dt>Why it's here</dt><dd>{html.escape(spec['why'])}</dd>
+                  <dt>Last fetched OK</dt><dd>{html.escape(fmt_dt(m.get('last_success_utc'))[0])}</dd></dl>""",
+                            unsafe_allow_html=True)
+                if not df.empty:
+                    st.download_button("Download CSV", df.to_csv().encode("utf-8"), file_name=f"china_{key}.csv",
+                                       mime="text/csv", key=f"dl-{key}")
+
+    st.subheader("Verification · 数据核对")
+    st.caption("One observation per series, copied by hand from the original official release, compared with the "
+               "value this dashboard downloaded (tolerance ±0.05 for rounding).")
+    checks = run_checks(frames)
+    if checks:
+        st.dataframe(pd.DataFrame([{
+            "Series": SERIES[c["series"]]["en"] + {"lpr_1y": " – 1-year", "lpr_5y": " – 5-year"}.get(c.get("column", ""), ""),
+            "Period": c["period_label"], "Official release": c["official_value"],
+            "Dashboard": c["dashboard_value"], "Result": c["status"], "Original source": c["source_url"],
+        } for c in checks]), hide_index=True,
+            column_config={"Original source": st.column_config.LinkColumn("Original source")})
+
+    st.subheader("Conventions & notes")
+    st.markdown("""
+- **Exchange rate quotation:** USD/CNY = Chinese yuan per one US dollar. A rise means the yuan weakened; a fall means it strengthened.
+- **Growth rates** are year-on-year, as published by NBS – not annualised, not seasonally adjusted.
+- **January–February:** industrial production, retail sales and exports are published for Jan and Feb combined. January is blank; February shows the Jan–Feb cumulative growth.
+- **Sample period:** January 2016 onward (Loan Prime Rate from August 2019, when the reformed LPR began).
+- If a source cannot be reached, the chart keeps the last good data and shows a red **STALE** badge.
+""")
+
+    with st.sidebar:
+        with st.expander("Run details"):
+            for k in SERIES:
+                m = meta.get("series", {}).get(k, {})
+                st.markdown(f"**{k}** – {m.get('status', 'missing')}  \n{m.get('error') or ''}")
+            if LOG_FILE.exists():
+                st.download_button("Download refresh log", LOG_FILE.read_bytes(), file_name="refresh_log.csv")
+
+
+def _running_in_streamlit() -> bool:
+    try:
+        from streamlit import runtime
+        return runtime.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    if _running_in_streamlit():
+        streamlit_app()            # streamlit run China_monitoring.py
+    else:
+        sys.exit(main())           # python China_monitoring.py   (GitHub Actions)

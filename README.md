@@ -27,6 +27,15 @@ VERIFICATION.md                  <- template for your data checks + refresh evid
 
 After that the workflow runs every day by itself. You can also press **Run workflow** whenever you like.
 
+### Streamlit
+
+The same file is also a Streamlit app. When Streamlit launches it, it shows the interactive dashboard instead of running as a script:
+
+- **Streamlit Community Cloud:** set the main file to `China_monitoring.py`. Make sure `requirements.txt` and the `.streamlit/` folder (dark Shanghai theme) are in the repo root.
+- **On your computer:** `streamlit run China_monitoring.py`
+
+The app shows the data the GitHub Actions job has saved in `docs/data/`. It also re-checks the official sources itself, at most every 6 hours, and a sidebar button lets you trigger that check by hand. If a source can't be reached, the app shows the saved data with a STALE badge, and the sidebar's *Run details* names the error.
+
 ### Running it on your own computer (optional)
 
 ```bash
